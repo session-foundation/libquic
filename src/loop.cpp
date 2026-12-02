@@ -246,7 +246,7 @@ namespace oxen::quic
 
     JobQueue::~JobQueue()
     {
-        log::debug(log_cat, "Destryoing job queue.");
+        log::debug(log_cat, "Destroying job queue.");
         if (job_waker)
             stop();
     }
