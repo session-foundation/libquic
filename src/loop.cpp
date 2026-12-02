@@ -262,16 +262,7 @@ namespace oxen::quic
 
         // Repeating this for a queue that is already stopped is harmless, so it does not wait for
         // the stopped check below.
-        {
-            // Dropping our references requests finalization of each timer's event; libevent runs
-            // those finalizers either during the loop's remaining iterations or, failing that, from
-            // event_base_free, so no entry is leaked by us going away first.  Note that finalization
-            // is only the *cleanup*: a timer that was armed or already woken has its callback
-            // destroyed here, not invoked.
-            std::lock_guard l{registry_mutex};
-            registry_stopped = true;
-            registry.clear();
-        }
+        stop_timers();
 
         // Destroying a dropped job runs arbitrary code -- a captured callback's destructor, for
         // instance -- so it happens outside both of our mutexes, since that code may want to touch
@@ -290,6 +281,20 @@ namespace oxen::quic
 
             job_queue.swap(dropped);
         }
+    }
+
+    void JobQueue::stop_timers()
+    {
+        assert(inside());
+
+        // Dropping our references requests finalization of each timer's event; libevent runs those
+        // finalizers either during the loop's remaining iterations or, failing that, from
+        // event_base_free, so no entry is leaked by us going away first.  Note that finalization is
+        // only the *cleanup*: a timer that was armed or already woken has its callback destroyed
+        // here, not invoked.
+        std::lock_guard l{registry_mutex};
+        registry_stopped = true;
+        registry.clear();
     }
 
     Loop::~Loop()

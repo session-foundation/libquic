@@ -146,6 +146,10 @@ namespace oxen::quic
 
         TimerID add_entry(std::chrono::microseconds interval, std::function<void()> f, bool one_shot);
 
+        // Cancels and forgets every timer and makes arming another one throw.  Must run on the loop,
+        // where no timer callback of this queue can be mid-run.
+        void stop_timers();
+
         void setup_job_waker();
         void process_job_queue();
 
