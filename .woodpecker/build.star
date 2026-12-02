@@ -9,9 +9,15 @@ apt_get = "apt-get -o=Dpkg::Use-Pty=0 -q"
 
 ngtcp2_deps = ["libngtcp2-dev", "libngtcp2-crypto-gnutls-dev"]
 
-# Focal doesn't get the CLI11, fmt and spdlog packages, so builds there use the bundled copies.
-old_lib_deps = ["gnutls-bin", "libevent-dev", "libgnutls28-dev", "libsodium-dev"] + ngtcp2_deps
-lib_deps = old_lib_deps + ["libcli11-dev", "libfmt-dev", "libspdlog-dev"]
+lib_deps = [
+    "gnutls-bin",
+    "libevent-dev",
+    "libgnutls28-dev",
+    "libsodium-dev",
+    "libcli11-dev",
+    "libfmt-dev",
+    "libspdlog-dev",
+] + ngtcp2_deps
 
 # WITH_LTO is given either way because it defaults to on.
 default_cmake = {
@@ -60,14 +66,6 @@ def backports(distro, pkgs):
         "echo deb http://deb.debian.org/debian %s-backports main >>/etc/apt/sources.list.d/backports.list" % distro,
         "eatmydata " + apt_get + " update",
         "eatmydata " + apt_get + " install -y " + " ".join(["%s/%s-backports" % (p, distro) for p in pkgs]),
-    ]
-
-def kitware_repo(distro):
-    return [
-        "eatmydata " + apt_get + " install -y curl ca-certificates",
-        "curl -sSL https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - >/usr/share/keyrings/kitware-archive-keyring.gpg",
-        'echo "deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ %s main" >/etc/apt/sources.list.d/kitware.list' % distro,
-        "eatmydata " + apt_get + " update",
     ]
 
 session_repo = [
@@ -195,13 +193,6 @@ def main(ctx):
         linux("Ubuntu latest", "ubuntu-rolling"),
         linux("Ubuntu 24.04 noble", "ubuntu-noble", setup = session_repo),
         linux("Ubuntu 22.04 jammy", "ubuntu-jammy", setup = session_repo),
-        linux(
-            "Ubuntu 20.04 focal",
-            "ubuntu-focal",
-            deps = ["g++-10", "g++"] + old_lib_deps,
-            setup = session_repo + kitware_repo("focal"),
-            cmake = {"CMAKE_C_COMPILER": "gcc-10", "CMAKE_CXX_COMPILER": "g++-10"},
-        ),
 
         # ARM builds; armhf builds in a 32-bit image on the arm64 agents.
         linux("Debian sid (ARM64)", "debian-sid", arch = "arm64", jobs = 4),
