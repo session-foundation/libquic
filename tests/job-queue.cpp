@@ -154,6 +154,40 @@ namespace oxen::quic::test
         SUCCEED("no post reached a freed waker");
     }
 
+    TEST_CASE("JobQueue - stop() stops the timers before it releases dropped jobs", "[jobqueue]")
+    {
+        // Releasing a dropped job can wake another thread -- a dropped call_get's broken promise
+        // does -- and that thread may then destroy the queue, so stop() must be done with the
+        // queue, timers included, by then.  A dropped job's destructor that can still arm a timer
+        // shows that stop() had yet to get to the timers.
+        Loop loop;
+        JobQueue jq{loop};
+
+        std::atomic<bool> timer_armed{false};
+        std::promise<void> released;
+        auto guard = std::shared_ptr<int>{new int{0}, [&](int* p) {
+                                              delete p;
+                                              try
+                                              {
+                                                  jq.call_later(1h, [] {});
+                                                  timer_armed = true;
+                                              }
+                                              catch (const std::runtime_error&)
+                                              {}
+                                              released.set_value();
+                                          }};
+
+        // Queued from inside a job, so that it is in the queue (not the running batch) when stop()
+        // takes the queue's contents.
+        jq.call_soon([&, g = std::move(guard)]() mutable {
+            jq.call_soon([g = std::move(g)] {});
+            jq.stop();
+        });
+
+        REQUIRE(released.get_future().wait_for(5s) == std::future_status::ready);
+        CHECK_FALSE(timer_armed);
+    }
+
     TEST_CASE("JobQueue - is_running says whether it has been stopped", "[jobqueue]")
     {
         Loop loop;
