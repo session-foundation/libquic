@@ -522,6 +522,9 @@ namespace oxen::quic
         {
             std::lock_guard<std::mutex> lock{job_queue_mutex};
             job_queue.swap(swapped_queue);
+            if (swapped_queue.empty())
+                return;
+            batch_in_progress.store(true, std::memory_order_relaxed);
         }
 
         // copy shared_ptr<bool> as a "running" canary, as this object's destructor
@@ -549,6 +552,13 @@ namespace oxen::quic
                 log::warning(log_cat, "Queued job raised an unknown exception");
             }
         }
+
+        // A stopped queue may already have been destroyed by one of the jobs just run, so
+        // batch_in_progress is left alone then; nothing asks a stopped queue whether it is busy.
+        if (!*running_ptr)
+            return;
+
+        batch_in_progress.store(false, std::memory_order_relaxed);
     }
 
     bool JobQueue::inside() const

@@ -4,6 +4,7 @@
 #include "timer_id.hpp"
 #include "utils.hpp"
 
+#include <atomic>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -125,6 +126,17 @@ namespace oxen::quic
         event_ptr job_waker;
         std::queue<Job> job_queue;
         std::mutex job_queue_mutex;
+
+        // True from the moment process_job_queue takes a non-empty batch off `job_queue` until the
+        // last job of that batch has returned, so that someone holding job_queue_mutex can tell a
+        // queue with nothing to do from one whose batch is running with the container already
+        // emptied.  Atomic only so that the batch's thread and an observer on another do not race;
+        // nothing relies on its ordering.  It is set under that mutex, together with the swap, so
+        // such an observer never sees it false for a batch just taken, and the clear needs no
+        // lock, because an observer that sees a stale true only has to look again later.  (A bool
+        // rather than an atomic_flag because it is written twice per batch, and an atomic_flag can
+        // only be set with an atomic exchange.)
+        std::atomic<bool> batch_in_progress{false};
 
         Loop& loop;
 
