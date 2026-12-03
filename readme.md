@@ -12,7 +12,7 @@ as new features and capabilities are added that are suitable for production use.
 ### Requirements:
 
 - CMake 3.13+
-- C++20 compiler (such as clang >= 10 or GCC >= 10)
+- C++20 compiler (such as clang >= 10 or GCC >= 11)
 - gnutls (>= 3.7.2)
 - libevent (>= 2.1)
 

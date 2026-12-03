@@ -4,12 +4,18 @@
 #include "timer_id.hpp"
 #include "utils.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <concepts>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 struct event_base;
 
@@ -120,11 +126,49 @@ namespace oxen::quic
     {
         friend class Loop;
 
-        std::shared_ptr<bool> running{std::make_shared<bool>(true)};
+        // Set once the queue has stopped (inverted because an atomic_flag can only start out
+        // clear).  Atomic because a drain can stop this queue from another loop's thread while this
+        // queue's loop is between two jobs of a batch, reading it with no lock; shared because
+        // process_job_queue keeps a reference as a canary that survives a job destroying the queue.
+        std::shared_ptr<std::atomic_flag> stopped{std::make_shared<std::atomic_flag>()};
 
         event_ptr job_waker;
         std::queue<Job> job_queue;
         std::mutex job_queue_mutex;
+
+        // True from the moment process_job_queue takes a non-empty batch off `job_queue` until the
+        // last job of that batch has returned, so that someone holding job_queue_mutex can tell a
+        // queue with nothing to do from one whose batch is running with the container already
+        // emptied.  Atomic only so that the batch's thread and an observer on another do not race;
+        // nothing relies on its ordering.  It is set under that mutex, together with the swap, so
+        // such an observer never sees it false for a batch just taken, and the clear needs no
+        // lock, because an observer that sees a stale true only has to look again later.  (A bool
+        // rather than an atomic_flag because it is written twice per batch, and an atomic_flag can
+        // only be set with an atomic exchange.)
+        std::atomic<bool> batch_in_progress{false};
+
+        // State of one drain; defined in loop.cpp.
+        struct Drain;
+
+        // `on_drained` is invoked once the queues are stopped: as a job on `deliver_on`'s own queue
+        // if given, otherwise on whichever loop thread finishes the teardown.
+        static void start_drain(
+                std::vector<JobQueue*> queues,
+                std::optional<std::chrono::microseconds> timeout,
+                std::function<void(bool)> on_drained,
+                Loop* deliver_on);
+
+        static bool drain_and_wait(std::vector<JobQueue*> queues, std::optional<std::chrono::microseconds> timeout);
+
+        // The timed drain() forms are the way in to the two above; the others forward to them.
+        template <std::same_as<JobQueue>... More>
+        friend bool drain(std::optional<std::chrono::microseconds> timeout, JobQueue& jq, More&... more);
+        template <std::same_as<JobQueue>... More>
+        friend void drain(
+                std::optional<std::chrono::microseconds> timeout,
+                std::function<void(bool forced)> on_drained,
+                JobQueue& jq,
+                More&... more);
 
         Loop& loop;
 
@@ -145,6 +189,10 @@ namespace oxen::quic
         void disarm(Entry& e);
 
         TimerID add_entry(std::chrono::microseconds interval, std::function<void()> f, bool one_shot);
+
+        // Cancels and forgets every timer and makes arming another one throw.  Must run on the loop,
+        // where no timer callback of this queue can be mid-run.
+        void stop_timers();
 
         void setup_job_waker();
         void process_job_queue();
@@ -178,11 +226,23 @@ namespace oxen::quic
         bool is_running()
         {
             std::lock_guard lock{job_queue_mutex};
-            return *running;
+            return !stopped->test();
         }
 
         // Calls stop() if not already called.
         ~JobQueue();
+
+        /// Drains this one queue: shorthand for `drain(*this)`.
+        void drain();
+
+        /// Shorthand for `drain(timeout, *this)`.
+        bool drain(std::optional<std::chrono::microseconds> timeout);
+
+        /// Shorthand for `drain(on_drained, *this)`.
+        void drain(std::function<void()> on_drained);
+
+        /// Shorthand for `drain(timeout, on_drained, *this)`.
+        void drain(std::optional<std::chrono::microseconds> timeout, std::function<void(bool forced)> on_drained);
 
         // Returns a pointer deleter that defers the actual destruction call to this JobQueue
         template <typename T>
@@ -412,7 +472,7 @@ namespace oxen::quic
             // this mutex on the loop thread, so a caller on another thread that checked and then
             // woke outside it could reach the event after it had been freed.
             std::lock_guard lock{job_queue_mutex};
-            if (!*running)
+            if (stopped->test())
                 throw std::runtime_error{"Attempting to queue job onto stopped loop."};
             job_queue.emplace(std::move(f));
             activate(*job_waker);
@@ -426,6 +486,140 @@ namespace oxen::quic
             call_soon([ptr = std::move(ptr)]() mutable { ptr.reset(); });
         }
     };
+
+    /// Drains a set of job queues and then stops them: runs everything queued on them,
+    /// including whatever those jobs go on to queue on each other, until every queue is empty
+    /// with nothing running at the same moment, and stops them all at that moment.  This is
+    /// for queues that hand work to one another (a job on one posts to another, whose job posts
+    /// back, ...), where draining or stopping them one at a time would lose the later hops.
+    /// The queues may be on different Loops.
+    ///
+    /// While the drain is in progress the queues keep working: jobs posted to them, from any
+    /// thread, are accepted and run.  A post that loses the race with the moment the queues are
+    /// found idle throws, as any post to a stopped queue does; no job is ever accepted and then
+    /// dropped by a drain that completes.
+    ///
+    /// Timers are treated differently, because a repeating timer would otherwise keep a drain
+    /// going for ever.  Starting a drain posts a job onto each queue that stops its timers the
+    /// way stop() does: when the queue reaches that job -- i.e. after the jobs already queued
+    /// when drain was called -- every timer and delayed call on it is cancelled (dropped, not
+    /// run), and from then on arming one (call_later, add_timer, add_wakeable) throws.
+    ///
+    /// Afterwards each queue is in exactly the state stop() leaves it in: is_running() is
+    /// false, posting to it throws, and destroying it does nothing further.
+    ///
+    /// A queue that is already stopped counts as drained, as does one that is stop()ped while
+    /// the drain is in progress.  Giving the same queue twice throws std::logic_error.  A Loop's
+    /// own queue (the one behind `Loop::call()` and friends) cannot be drained: the Loop's other
+    /// queues depend on it, since an off-loop stop() goes through it, and so do a drain's checks,
+    /// its teardown and its callback.
+    ///
+    /// Drains are independent of one another: several may be in progress at once, over the same
+    /// queues or over sets that share some.  A queue that another drain, or stop(), has stopped
+    /// counts as drained for this one, which says nothing about any work dropped when it was
+    /// stopped.  So a drain with a shorter limit cuts a longer one over the same queues short, and
+    /// the longer one then reports that it forced nothing.
+    ///
+    /// The queues, and their Loops, must outlive the drain: none may be destroyed until a
+    /// blocking drain has returned or a non-blocking one has invoked its callback.
+    ///
+    /// This form blocks until the queues are stopped, and returns on the calling thread.  It
+    /// must not be called from the loop thread of any of the queues, since that thread would
+    /// have to run the jobs being waited for; it throws std::logic_error if it is.
+    template <std::same_as<JobQueue>... More>
+    void drain(JobQueue& jq, More&... more)
+    {
+        drain(std::nullopt, jq, more...);
+    }
+
+    /// As `drain(jq, more...)`, but if the queues have not drained after `timeout` they are
+    /// stopped anyway, all in one step, so that a chain of jobs cannot hop from a queue still
+    /// running to one already stopped.  Queued jobs are then dropped, and a queue that is
+    /// part-way through a batch at that moment (on another loop than the one making the
+    /// decision) runs none of that batch's remaining jobs; a job actually executing is never
+    /// interrupted, and finishes.
+    ///
+    /// The limit is not watched by a timer: it is examined when the drain looks at the queues,
+    /// which it does once it has started and then each time the queue it is waiting on has got
+    /// through the work ahead of it.  So a timed drain can outlast its limit by however long the
+    /// work it is waiting behind takes.  A queue that has not yet run the drain's own
+    /// timer-stopping job counts as not drained, so a limit that is already up, or very short,
+    /// can make a drain report `forced` with no real work outstanding.
+    ///
+    /// Returns `forced`: true if this drain found a queue still busy after its time limit and
+    /// stopped the queues with that work outstanding; false if it found them all drained and
+    /// stopped them as they were.  It reports what this drain did, not what state anyone else
+    /// left the queues' work in: a queue stopped by stop() or by another drain counts as
+    /// drained.  The clock is only consulted when a queue is found busy, so queues found
+    /// drained after the limit has passed still report false.
+    ///
+    ///     if (bool forced = drain(3s, a, b)) { ... }
+    ///
+    /// An empty `timeout` never times out, which makes this exactly `drain(jq, more...)`
+    /// returning false; it is there so that a caller deciding at run time whether to have a
+    /// timeout can make the same call either way.  Spell it `std::nullopt` or pass an empty
+    /// optional: a bare `{}` is ambiguous with `drain(on_drained, jq, more...)`.
+    template <std::same_as<JobQueue>... More>
+    bool drain(std::optional<std::chrono::microseconds> timeout, JobQueue& jq, More&... more)
+    {
+        return JobQueue::drain_and_wait({&jq, &more...}, timeout);
+    }
+
+    /// Non-blocking form of `drain(jq, more...)`: starts the drain and returns at once.
+    ///
+    /// `on_drained` is invoked exactly once, after the queues are stopped, on the loop thread
+    /// of `jq`, the first queue given (as a job on that Loop's own queue, since `jq` is
+    /// stopped by then), and never from within this call.  It must not destroy that Loop, nor
+    /// block waiting for it.
+    ///
+    /// Unlike the blocking forms, this may be called from any thread, including from a job on
+    /// one of the queues being drained.
+    template <std::same_as<JobQueue>... More>
+    void drain(std::function<void()> on_drained, JobQueue& jq, More&... more)
+    {
+        drain(
+                std::nullopt,
+                [f = std::move(on_drained)](bool) {
+                    if (f)
+                        f();
+                },
+                jq,
+                more...);
+    }
+
+    /// Non-blocking form of `drain(timeout, jq, more...)`, with the timeout's semantics and
+    /// the callback's rules of the two forms it combines.  `on_drained` is passed `forced`, with
+    /// the meaning described for `drain(timeout, jq, more...)`.
+    template <std::same_as<JobQueue>... More>
+    void drain(
+            std::optional<std::chrono::microseconds> timeout,
+            std::function<void(bool forced)> on_drained,
+            JobQueue& jq,
+            More&... more)
+    {
+        JobQueue::start_drain({&jq, &more...}, timeout, std::move(on_drained), &jq.loop);
+    }
+
+    inline void JobQueue::drain()
+    {
+        quic::drain(*this);
+    }
+
+    inline bool JobQueue::drain(std::optional<std::chrono::microseconds> timeout)
+    {
+        return quic::drain(timeout, *this);
+    }
+
+    inline void JobQueue::drain(std::function<void()> on_drained)
+    {
+        quic::drain(std::move(on_drained), *this);
+    }
+
+    inline void JobQueue::drain(
+            std::optional<std::chrono::microseconds> timeout, std::function<void(bool forced)> on_drained)
+    {
+        quic::drain(timeout, std::move(on_drained), *this);
+    }
 
     class Loop
     {
