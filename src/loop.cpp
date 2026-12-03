@@ -7,6 +7,7 @@
 
 #include <fmt/ranges.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 
@@ -239,6 +240,184 @@ namespace oxen::quic
         }
     };
 
+    struct JobQueue::Drain
+    {
+        const std::vector<JobQueue*> queues;
+
+        // The same queues by address: every drain takes the queue mutexes in this one order, which
+        // is what keeps two drains (or a drain and the start of another) from deadlocking.
+        const std::vector<JobQueue*> lock_order;
+
+        // The first queue's Loop for a non-blocking drain, whose callback is delivered there; null
+        // for a blocking one, whose completion only wakes the caller and so runs wherever the
+        // teardown ends.
+        Loop* const deliver_on;
+        std::function<void(bool)> on_drained;
+
+        const std::optional<std::chrono::steady_clock::time_point> deadline;
+
+        // No lock: only the one check in flight writes it, before the teardown that ends with the
+        // read in finish().
+        bool forced{false};
+
+        Drain(std::vector<JobQueue*> queues,
+              std::vector<JobQueue*> lock_order,
+              Loop* deliver_on,
+              std::function<void(bool)> on_drained,
+              std::optional<std::chrono::steady_clock::time_point> deadline) :
+                queues{std::move(queues)},
+                lock_order{std::move(lock_order)},
+                deliver_on{deliver_on},
+                on_drained{std::move(on_drained)},
+                deadline{deadline}
+        {}
+
+        std::vector<std::unique_lock<std::mutex>> lock_queues() const
+        {
+            std::vector<std::unique_lock<std::mutex>> held;
+            held.reserve(lock_order.size());
+            for (auto* q : lock_order)
+                held.emplace_back(q->job_queue_mutex);
+            return held;
+        }
+
+        // Runs as a job on a Loop's own queue, never on a queue being drained, so that on its own
+        // loop it cannot be inside one of that loop's batches: there an empty `job_queue` is exact,
+        // and a queue with work pending has its waker active already, so its batch comes before a
+        // recheck queued behind it.  A queue on another loop may be mid-batch, which its
+        // batch_in_progress flag shows.
+        //
+        // If every queue is drained (stopped, or empty with no batch running) they are all stopped
+        // as they are; if not, and the time is up, they are all stopped regardless, which is the
+        // one case reported as forced.
+        // Either way it happens in one step under all the queue mutexes, so a concurrent post
+        // either landed first (and the queue is not drained) or finds the queue stopped and throws.
+        // Otherwise the next look waits behind the work of the first queue found busy.
+        static void check(std::shared_ptr<Drain> d)
+        {
+            JobQueue* busy = nullptr;
+            bool decided = false;
+            {
+                auto held = d->lock_queues();
+                for (auto* q : d->queues)
+                {
+                    if (!q->stopped->test() &&
+                        (!q->job_queue.empty() || q->batch_in_progress.load(std::memory_order_relaxed)))
+                    {
+                        busy = q;
+                        break;
+                    }
+                }
+
+                if (!busy || (d->deadline && std::chrono::steady_clock::now() >= *d->deadline))
+                {
+                    for (auto* q : d->queues)
+                        q->stopped->test_and_set();
+                    d->forced = busy != nullptr;
+                    decided = true;
+                }
+            }
+
+            if (decided)
+                tear_down_from(std::move(d), 0);
+            else
+                busy->loop.main_queue.call_soon([d = std::move(d)]() mutable { check(std::move(d)); });
+        }
+
+        // Finishes off queue `i` and those after it, then the drain.  Each queue's remaining
+        // teardown (its waker, and its queued jobs and timers after a forced stop) has to happen on
+        // its own loop, so this hops to queue `i`'s loop, stops it and the queues after it that
+        // live there, and hops on to the next queue's loop, or finishes.  A hop goes through that
+        // Loop's own queue because the queue itself is stopped by now, and it is always a hop, never
+        // done in place, because the first call can come from inside drain() itself.  stop() does
+        // exactly the teardown wanted; run on the loop, it also comes after any stop() of the queue
+        // already under way there, so a queue stopped by hand is finished with too.
+        static void tear_down_from(std::shared_ptr<Drain> d, size_t i)
+        {
+            auto& loop = d->queues[i]->loop;
+            loop.main_queue.call_soon([d = std::move(d), i]() mutable {
+                for (; i < d->queues.size() && d->queues[i]->inside(); i++)
+                    d->queues[i]->stop();
+
+                if (i < d->queues.size())
+                    tear_down_from(std::move(d), i);
+                else if (d->deliver_on && !d->deliver_on->inside())
+                    d->deliver_on->main_queue.call_soon([d = std::move(d)]() mutable { finish(std::move(d)); });
+                else
+                    finish(std::move(d));
+            });
+        }
+
+        static void finish(std::shared_ptr<Drain> d)
+        {
+            auto f = std::move(d->on_drained);
+            if (f)
+                f(d->forced);
+        }
+    };
+
+    void JobQueue::start_drain(
+            std::vector<JobQueue*> queues,
+            std::optional<std::chrono::microseconds> timeout,
+            std::function<void(bool)> on_drained,
+            Loop* deliver_on)
+    {
+        for ([[maybe_unused]] auto* q : queues)
+            assert(q != &q->loop.main_queue);
+
+        auto lock_order = queues;
+        std::ranges::sort(lock_order);
+        if (std::ranges::adjacent_find(lock_order) != lock_order.end())
+            throw std::logic_error{"JobQueue::drain: the same queue was given more than once"};
+
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        if (timeout)
+            deadline = std::chrono::steady_clock::now() + *timeout;
+
+        auto d = std::make_shared<Drain>(
+                std::move(queues), std::move(lock_order), deliver_on, std::move(on_drained), deadline);
+
+        bool all_stopped = true;
+        {
+            auto held = d->lock_queues();
+            for (auto* q : d->queues)
+            {
+                if (q->stopped->test())
+                    continue;
+                all_stopped = false;
+                // Queued directly rather than through call_soon, which would retake the mutex.
+                // Being a job, it runs on the loop, where none of this queue's timer callbacks can
+                // be mid-run, and it keeps the queue from counting as drained until it has.
+                q->job_queue.emplace([q] { q->stop_timers(); });
+                activate(*q->job_waker);
+            }
+        }
+
+        if (all_stopped)
+            Drain::tear_down_from(std::move(d), 0);
+        else
+        {
+            auto& first = d->queues.front()->loop;
+            first.main_queue.call_soon([d = std::move(d)]() mutable { Drain::check(std::move(d)); });
+        }
+    }
+
+    bool JobQueue::drain_and_wait(std::vector<JobQueue*> queues, std::optional<std::chrono::microseconds> timeout)
+    {
+        for (auto* q : queues)
+            if (q->inside())
+                throw std::logic_error{
+                        "JobQueue::drain: the blocking form cannot be called from the loop thread of a queue being "
+                        "drained"};
+
+        // Shared rather than on our stack: the waking set_value is still running on the loop
+        // thread when this thread can already have returned.
+        auto done = std::make_shared<std::promise<bool>>();
+        auto forced = done->get_future();
+        start_drain(std::move(queues), timeout, [done](bool f) { done->set_value(f); }, nullptr);
+        return forced.get();
+    }
+
     JobQueue::JobQueue(Loop& l) : loop{l}
     {
         setup_job_waker();
@@ -275,7 +454,7 @@ namespace oxen::quic
                 return;
 
             log::debug(log_cat, "Stopping/cancelling job queue events");
-            *running = false;
+            stopped->test_and_set();
 
             job_waker.reset();
 
@@ -527,12 +706,12 @@ namespace oxen::quic
             batch_in_progress.store(true, std::memory_order_relaxed);
         }
 
-        // copy shared_ptr<bool> as a "running" canary, as this object's destructor
+        // copy shared_ptr<atomic_flag> as a "stopped" canary, as this object's destructor
         // should eventually be one of the queued jobs, after which no further jobs
         // should run.
-        auto running_ptr = running;
+        auto stopped_ptr = stopped;
 
-        while (not swapped_queue.empty() && *running_ptr)
+        while (not swapped_queue.empty() && !stopped_ptr->test())
         {
             auto job = std::move(swapped_queue.front());
             swapped_queue.pop();
@@ -555,7 +734,7 @@ namespace oxen::quic
 
         // A stopped queue may already have been destroyed by one of the jobs just run, so
         // batch_in_progress is left alone then; nothing asks a stopped queue whether it is busy.
-        if (!*running_ptr)
+        if (stopped_ptr->test())
             return;
 
         batch_in_progress.store(false, std::memory_order_relaxed);
