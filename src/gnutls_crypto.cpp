@@ -957,16 +957,29 @@ namespace oxen::quic
         if (_is_client)
         {
             // Client does validation through a remote pubkey provided when calling endpoint::connect
-            bool success = !_expected_remote_key || *_remote_key == _expected_remote_key;
-            if (success)
-                log::debug(log_cat, "Client successfully validated server pubkey; accepting connection");
-            else
+            if (!_expected_remote_key)
+            {
+                log::debug(log_cat, "No expected server pubkey given; accepting connection");
+                return true;
+            }
+            // The server's key is unset when it presented something that is not a 32-byte raw
+            // public key, such as an X.509 certificate or a raw key of some other algorithm.
+            if (!_remote_key)
+            {
+                log::warning(log_cat, "Server did not provide a usable Ed25519 pubkey; rejecting connection");
+                return false;
+            }
+            if (*_remote_key != *_expected_remote_key)
+            {
                 log::warning(
                         log_cat,
                         "Mismatch during server pubkey verification: expected {}, got {}",
                         oxenc::to_hex(_expected_remote_key->begin(), _expected_remote_key->end()),
                         oxenc::to_hex(_remote_key->begin(), _remote_key->end()));
-            return success;
+                return false;
+            }
+            log::debug(log_cat, "Client successfully validated server pubkey; accepting connection");
+            return true;
         }
 
         // Server does validation through optional callback
