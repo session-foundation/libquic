@@ -17,12 +17,12 @@ set(BUILD_SHARED_LIBS OFF)
 include_directories(BEFORE SYSTEM ${DEPS_DESTDIR}/include)
 
 check_submodule(oxen-logging fmt spdlog)
-check_submodule(oxen-encoding)
 
 # oxen::logging (and implicitly fmt/spdlog):
 include(oxen-logging/cmake/load.cmake)
 
 # oxenc
 if (NOT TARGET oxenc::oxenc)
+    check_submodule(oxen-encoding)
     sessiondep_or_submodule(liboxenc 1.4.0 oxen-encoding oxenc::oxenc)
 endif()
