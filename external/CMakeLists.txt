@@ -16,10 +16,11 @@ set(BUILD_SHARED_LIBS OFF)
 
 include_directories(BEFORE SYSTEM ${DEPS_DESTDIR}/include)
 
-check_submodule(oxen-logging fmt spdlog)
-
 # oxen::logging (and implicitly fmt/spdlog):
-include(oxen-logging/cmake/load.cmake)
+if (NOT TARGET oxen::logging)
+    check_submodule(oxen-logging fmt spdlog)
+    include(oxen-logging/cmake/load.cmake)
+endif()
 
 # oxenc
 if (NOT TARGET oxenc::oxenc)
